@@ -122,6 +122,14 @@ Rules:
 - If context changed since the draft was written (someone replied, the fix already shipped), don't send stale text. Revise it and leave it pending, with a note explaining why.
 - Don't write the outcome into a card you've acted on and leave it in place. Any edit changes its sha, so it shows as pending again and the user answers it twice. Delete it, or move it out of the queue, once handled.
 
+When an accepted Slack click includes an `id`, report the result as the owning session before clearing the draft. Use the click's `id`, with `--as <your session id>` if needed.
+
+- `board.py outcome <id> --sent <Slack permalink>` after Slack confirms every message in the draft. Link the first message for a batch.
+- `board.py outcome <id> --failed '<reason>'` for a definite failure or when you skip the send because the approved draft or destination changed. Include how many messages were sent if the batch stopped partway through.
+- `board.py outcome <id> --unconfirmed '<reason>'` when Slack's result is unknown. Check Slack before attempting another send. Report the confirmed outcome once you know it.
+
+If reporting a confirmed send fails, retry the report with the same `id` and link. The outcome stays beside the approval in Today after the draft is removed. Clicks without an `id` keep the usual review flow.
+
 ## Session board and claims
 
 With several agent sessions at once, the Sessions page (`/board`) shows what each one is doing.

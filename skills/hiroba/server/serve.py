@@ -143,6 +143,9 @@ def local_host(host: str) -> bool:
 REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"
 DECISIONS = REVIEW / "decisions.jsonl"
+OUTCOMES = REVIEW / "outcomes"
+APPROVAL_ID = re.compile(r"[0-9a-f]{32}")
+SLACK_PERMALINK = re.compile(r"https://[a-z0-9-]+\.slack\.com/archives/[a-z0-9]+/p[0-9]+(?:\?[^\s#]*)?", re.I | re.ASCII)
 LOCK = threading.Lock()
 CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
 # Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
@@ -446,6 +449,8 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
         entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
         if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
             entry["owner"], entry["owner_id"] = owner_rec.get("name") or owner_rec["id"], owner_rec["id"]
+            if action == "accepted" and rel.startswith("slack/"):
+                entry["id"] = secrets.token_hex(16)
         elif oid and label:  # its owner is gone: the click goes to every listener instead of to nobody
             entry["owner_was"] = label
         elif label:  # an owner that never resolved to a session (written before ids): by name, as before
@@ -476,6 +481,24 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
         else:
             ref_on_click(rel, action, note, data)
+
+
+def find_approval(approval_id: str) -> dict | None:
+    try:
+        lines = jsonl_lines(DECISIONS)
+    except FileNotFoundError:
+        return None
+    for line in reversed(lines):
+        if approval_id not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("id") == approval_id and entry.get("owner_id")
+                and entry.get("action") == "accepted" and str(entry.get("path", "")).startswith("slack/")):
+            return entry
+    return None
 
 
 def new_clicks(after: int) -> tuple:
@@ -908,7 +931,7 @@ PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
 # Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
 # changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
-               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal", "/api/session"}
+               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal", "/api/session", "/api/outcome"}
 _dev_cache: tuple = (None, [])
 
 
@@ -3979,6 +4002,7 @@ T_CSS = r"""
 .box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 14px;box-shadow:var(--shadow)}
 .feed{font-size:12px}.feed div{display:flex;gap:6px;padding:5px 0;border-bottom:1px solid var(--line)}.feed div:last-child{border:0}
 .feed .ok{color:var(--ok)}.feed .q{color:var(--warn)}.feed .w{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.feed .result{max-width:50%;min-width:0;overflow-wrap:anywhere}
 #toast2{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:999px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
 #toast2.show{opacity:1}
 .hint{font-size:12px;color:var(--muted);margin-top:16px}
@@ -4207,9 +4231,20 @@ def _feed() -> str:
         ok = n <= cursor or n <= (seen.get(e.get("owner_id") or owner, 0) if owner else anyone)
         what = e["action"] + (f" {e['note'].split(' | ')[0]}" if e["action"] == "chose" and e.get("note") else "")
         name = re.sub(r"^\[(go|done|decision)\]\s*", "", Path(e["path"]).stem, flags=re.I)
+        approval_id = e.get("id")
+        outcome = ""
+        if isinstance(approval_id, str) and APPROVAL_ID.fullmatch(approval_id):
+            result = board.read(OUTCOMES / f"{approval_id}.json")
+            if isinstance(result, dict) and isinstance(detail := result.get("detail"), str):
+                status = result.get("status")
+                if status == "sent" and SLACK_PERMALINK.fullmatch(detail):
+                    outcome = f"<a class='ok' href='{esc(detail)}' aria-label='Open sent Slack message'>Sent ↗</a>"
+                elif status in ("failed", "unconfirmed"):
+                    outcome = f"<span class='result'>{status.capitalize()} · {esc(detail)}</span>"
+        pickup = "" if outcome else f"<span class='{'ok' if ok else 'q'}'>{'✓' if ok else '…'}</span>"
         out.append(
-            f"<div title='{esc(e.get('note', ''))}'><span class='{'ok' if ok else 'q'}'>{'✓' if ok else '…'}</span>"
-            f"<span>{esc(e['ts'][11:16])}</span><b>{esc(what)}</b><span class='w'>{esc(name)}{' → ' + esc(owner) if owner else ''}</span></div>"
+            f"<div title='{esc(e.get('note', ''))}'>{pickup}"
+            f"<span>{esc(e['ts'][11:16])}</span><b>{esc(what)}</b><span class='w'>{esc(name)}{' → ' + esc(owner) if owner else ''}</span>{outcome}</div>"
         )
     return "".join(out)
 
@@ -4542,6 +4577,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, json.dumps(board_api(), default=str).encode(), "application/json")
         if url.path == "/api/session":
             return self.session_get(url.query)
+        if url.path == "/api/outcome":
+            return self.send(405, b"use POST", "text/plain", headers={"Allow": "POST"})
         if url.path == "/api/inbox":
             return self.inbox(url.query)
         if url.path == "/api/ref" or url.path.startswith("/api/ref/"):
@@ -4732,6 +4769,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.presence(path, body)
         if path == "/api/message":
             return self.post_msg(body)
+        if path == "/api/outcome":
+            return self.post_outcome(body)
         if path == "/api/session":
             return self.session_post(body)
         try:
@@ -5106,6 +5145,45 @@ class Handler(BaseHTTPRequestHandler):
             return self.id_error(e)
         fold_merged()
         self.send_json(200, {**ids.public(ROOT, rec, forget_days=fd), "created": "new" in events})
+
+    def post_outcome(self, body: dict) -> None:
+        if not self.token_ok():
+            return
+        approval_id, status, detail = body.get("approval_id"), body.get("status"), body.get("detail")
+        if (not isinstance(approval_id, str) or not APPROVAL_ID.fullmatch(approval_id)
+                or status not in ("sent", "failed", "unconfirmed") or not isinstance(detail, str)
+                or not detail.strip() or len(detail) > 1000):
+            return self.send(400, b"bad request: needs an approval ID, an outcome and a detail (1-1000 chars)", "text/plain")
+        detail = detail.strip()
+        if status == "sent" and not SLACK_PERMALINK.fullmatch(detail):
+            return self.send(400, b"Sent needs an HTTPS Slack message permalink", "text/plain")
+        rec = self.actor(body.get("as"), body.get("sid"), mint=False, touch=False)
+        if rec is None:
+            return
+        result = {"status": status, "detail": detail}
+        path = OUTCOMES / f"{approval_id}.json"
+        try:
+            approval = find_approval(approval_id)
+            if approval is None:
+                return self.send(404, b"Slack approval not found", "text/plain")
+            if approval["owner_id"] not in ids.ids_of(ROOT, rec):
+                return self.send(403, b"Only the approval's session can report its outcome", "text/plain")
+            with LOCK:
+                try:
+                    previous = json.loads(path.read_text())
+                except FileNotFoundError:
+                    previous = {}
+                if not isinstance(previous, dict):
+                    raise ValueError("invalid outcome")
+                conflict = previous.get("status") in ("sent", "failed") and previous != result
+                if not conflict and previous != result:
+                    OUTCOMES.mkdir(mode=0o700, exist_ok=True)
+                    board.write(path, result)
+        except (OSError, ValueError):
+            return self.send(500, b"Couldn't save the approval outcome", "text/plain")
+        if conflict:
+            return self.send(409, b"This approval already has a final outcome", "text/plain")
+        self.send_json(200, result)
 
     def post_msg(self, body: dict) -> None:
         if not self.token_ok():

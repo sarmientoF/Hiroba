@@ -40,6 +40,8 @@ Two kinds of cards.
 
 **Drafts** are messages going out under my name (a Slack reply, a GitHub comment, a Linear update). I see the rendered version and the exact text that will be sent, and I Accept, Reject, Edit, or ask for an Update.
 
+For Slack drafts assigned to a session, Today shows the agent's reported result beside my approval. Sent includes a link to the posted message.
+
 ![A Slack draft: the readable version and the exact mrkdwn that gets sent](docs/draft-slack.jpg)
 
 **Decision cards** are calls that are mine to make. Each has the facts (with numbers and their time windows), mutually-exclusive options, and the agent's recommendation. One card can ask several questions, including "choose any" ones. I pick and hit Go; the agent does exactly what the card said it would.

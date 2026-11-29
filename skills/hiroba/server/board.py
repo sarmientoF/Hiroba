@@ -9,6 +9,7 @@
   board.py signal --as NAME                                 # counts only: what waits for you (pending, urgent, waking)
   board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
   board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
+  board.py outcome APPROVAL_ID --sent URL [--as ID]        # report the result of an approved Slack draft
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
@@ -254,7 +255,8 @@ def remote() -> tuple:
 
 RETRY_FOR = 5.0
 # Safe to send twice: the same answer, no second side effect. A message or a new draft isn't.
-SAFE_TO_REPEAT = {"/api/ref", "/api/ref/index", "/api/status", "/api/claim", "/api/release", "/api/beat", "/api/board", "/api/inbox", "/api/pair/poll"}
+SAFE_TO_REPEAT = {"/api/ref", "/api/ref/index", "/api/status", "/api/claim", "/api/release", "/api/beat",
+                  "/api/board", "/api/inbox", "/api/pair/poll", "/api/outcome"}
 
 
 def may_retry(path: str, reason) -> bool:
@@ -668,6 +670,23 @@ def cmd_send(a, root: Path) -> None:
         print(f"sent #{d['id']} to {to if isinstance(to, str) else a.to}")
 
 
+def cmd_outcome(a, root: Path) -> None:
+    name, sid = _hint(a), session_id()
+    if not name and not sid:
+        sys.exit(NO_WHO)
+    if a.sent is not None:
+        status, detail = "sent", a.sent
+    elif a.failed is not None:
+        status, detail = "failed", a.failed
+    else:
+        status, detail = "unconfirmed", a.unconfirmed
+    code, d = http("POST", "/api/outcome", {"approval_id": a.approval_id, "as": name, "sid": sid,
+                                           "status": status, "detail": detail})
+    if code != 200:
+        _fail(code, d)
+    print(f"Recorded {status} for approval {a.approval_id}")
+
+
 def _msg_text(m: dict) -> str:
     who = m["from"] + (" (verified)" if m.get("verified") is True and m["from"] == "user" else "")
     if m["from"] != "user" and ids.is_id(m.get("from_id")):  # an id shaped value only: nothing else can pose as a mark
@@ -1027,6 +1046,13 @@ def main() -> None:
     w.add_argument("--timeout", type=float, metavar="SECONDS", help="give up after this long (default: wait for good)")
     w.add_argument("--clicks-only", action="store_true", help="leave messages for board.py inbox")
     w.add_argument("--json", action="store_true", help="messages as one JSON object per line (clicks always are)")
+    o = sub.add_parser("outcome", help="report the result of an approved Slack draft")
+    o.add_argument("approval_id")
+    o.add_argument("--as", dest="name", help="your session id")
+    result = o.add_mutually_exclusive_group(required=True)
+    result.add_argument("--sent", metavar="URL", help="the confirmed Slack message permalink")
+    result.add_argument("--failed", metavar="REASON", help="a confirmed send failure")
+    result.add_argument("--unconfirmed", metavar="REASON", help="Slack's result is unknown")
     q = sub.add_parser("whoami", help="your session id and name")
     q.add_argument("--as", dest="name")
     q.add_argument("--json", action="store_true")
@@ -1076,7 +1102,8 @@ def main() -> None:
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave,
-     "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
+     "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "outcome": cmd_outcome,
+     "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":

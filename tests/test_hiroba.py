@@ -824,6 +824,62 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(ticks(), 2)
         self.assertIn("→ alpha</span>", self.call("GET", "/")[1])
 
+    def test_slack_outcome_follows_the_approval_after_the_draft_is_removed(self):
+        a, _ = self.pair_of()
+        card = self.agent("POST", "/api/draft", {"as": a, "platform": "slack", "title": "Send", "content": DRAFT})[1]["path"]
+        self.assertEqual(self.call("POST", "/api/decision", {"path": card, "sha": self.sha(card), "action": "accepted"})[0], 200)
+        click, = self.agent("GET", f"/api/wait?as={a}&after=0&timeout=0")[1]["clicks"]
+        approval = json.loads(click)
+        approval_id = approval["id"]
+        self.assertEqual(approval["owner_id"], a)
+        self.assertNotIn("Sent ↗", self.call("GET", "/")[1])
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        env.update(HIROBA_URL=self.live(), HIROBA_TOKEN=self.s.TOKEN, HIROBA_SESSION=a)
+
+        def report(flag, detail):
+            result = subprocess.run([sys.executable, str(SERVER / "board.py"), "outcome", approval_id, flag, detail],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        report("--unconfirmed", "Slack timed out")
+        self.assertIn("Unconfirmed · Slack timed out", self.call("GET", "/")[1])
+        (self.tmp / card).unlink()
+        url = "https://example.slack.com/archives/C1/p135854651700023?thread_ts=1358546515.000008&cid=C1"
+        report("--sent", url)
+        report("--sent", url)
+        page = self.call("GET", "/")[1]
+        self.assertIn(f"href='{url.replace('&', '&amp;')}'", page)
+        self.assertIn("Sent ↗", page)
+        self.assertNotIn("Unconfirmed", page)
+        self.assertEqual(self.log(), [approval])
+        self.assertEqual(self.agent("GET", f"/api/wait?as={a}&after=1&timeout=0")[1]["clicks"], [])
+
+    def test_slack_outcome_requires_the_owning_session_and_protects_the_final_result(self):
+        owner_key = self.paired_key("owner machine", "10.0.0.9")
+        other_key = self.paired_key("other machine", "10.0.0.8")
+        sessions = []
+        for name in ("owner", "other"):
+            code, beat = self.agent("POST", "/api/beat", {"sid": f"s-{name}", "name": name, "state": "idle"}, token=owner_key)
+            self.assertEqual(code, 200, beat)
+            sessions.append(beat["id"])
+        owner, other = sessions
+        rel = self.agent("POST", "/api/draft", {"as": owner, "platform": "slack", "title": "Send", "content": DRAFT},
+                         token=owner_key)[1]["path"]
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "sha": self.sha(rel), "action": "accepted"})[0], 200)
+        body = {"approval_id": self.log()[0]["id"], "as": owner, "status": "failed", "detail": "<channel> access denied"}
+        post = lambda **changes: self.agent("POST", "/api/outcome", {**body, **changes}, token=owner_key, ip="10.0.0.50")[0]
+        self.assertEqual(self.call("POST", "/api/outcome", body)[0], 401)
+        self.assertEqual(self.agent("POST", "/api/outcome", body, token=other_key)[0], 403)
+        self.assertEqual(self.agent("POST", "/api/outcome", {**body, "as": other}, token=owner_key)[0], 403)
+        self.assertEqual(post(approval_id="../draft"), 400)
+        self.assertEqual(post(approval_id="0" * 32), 404)
+        self.assertEqual(post(status="sent", detail="https://example.slack.com.evil.invalid/archives/C1/p1"), 400)
+        self.assertEqual(post(), 200)
+        self.assertEqual(post(), 200)
+        self.assertEqual(post(status="sent", detail="https://example.slack.com/archives/C1/p1"), 409)
+        self.assertIn("Failed · &lt;channel&gt; access denied", self.call("GET", "/")[1])
+
     def test_today_refresh_keeps_the_reader_in_place(self):
         js = self.s.T_JS
         self.assertIn("document.hidden||Date.now()-lastTouch<4000", js)
